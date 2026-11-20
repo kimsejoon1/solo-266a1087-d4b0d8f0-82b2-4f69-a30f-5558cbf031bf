@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}疏浚方量核算 - 测深成果分片质检{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>基期</h2>
+  {% if baseline %}
+    <p>当前基期：<b>#{{ baseline.baseline_id }}</b>
+       （固定于 {{ baseline.created_at }}，实测水深 {{ baseline.cell_count }} 格）</p>
+  {% else %}
+    <p class="muted">尚未固定基期。开挖前请先固定一份基期：以开始固定时已交的实测水深为准。</p>
+  {% endif %}
+  <form class="inline" method="post" action="{{ url_for('fix_baseline') }}">
+    <button type="submit">{{ '重新固定基期' if baseline else '固定基期' }}</button>
+    <span class="muted">固定期间照常交图，核算仍用原基期；新基期完整保存后才生效。</span>
+  </form>
+</div>
+
+<div class="card">
+  <h2>方量核算</h2>
+  <form class="inline" method="post" action="{{ url_for('volume') }}">
+    <label>起行 <input type="number" name="r0" step="1" value="{{ form.r0 }}" required></label>
+    <label>止行 <input type="number" name="r1" step="1" value="{{ form.r1 }}" required></label>
+    <label>起列 <input type="number" name="c0" step="1" value="{{ form.c0 }}" required></label>
+    <label>止列 <input type="number" name="c1" step="1" value="{{ form.c1 }}" required></label>
+    <label>每格面积（㎡） <input type="number" name="area" step="any" min="0" value="{{ form.area }}" required></label>
+    <button type="submit">核算</button>
+  </form>
+  <p class="muted">
+    起止行列按全局格网计（瓦片坐标×64＋格内坐标，含端点）。一次核算只用同一基期与同一现期快照；
+    只比较两期都有实测值的同址格，旧库未保存水深的格计为不可比。
+  </p>
+</div>
+
+{% if result %}
+<div class="card">
+  <h2>核算结果</h2>
+  <p class="muted">
+    基期 #{{ result.baseline_id }}（{{ result.baseline_time }}）；
+    范围：行 {{ result.r0 }} ~ {{ result.r1 }}，列 {{ result.c0 }} ~ {{ result.c1 }}；
+    每格面积 {{ result.cell_area }} ㎡
+  </p>
+  <div class="summary">
+    <div class="chip"><b>{{ result.comparable }}</b>可比格数</div>
+    <div class="chip"><b>{{ result.incomparable }}</b>不可比格数</div>
+    {% if result.comparable > 0 %}
+    <div class="chip"><b>{{ "%.2f"|format(result.dig_volume) }}</b>挖深体积（m³）</div>
+    <div class="chip"><b>{{ "%.2f"|format(result.silt_volume) }}</b>回淤体积（m³）</div>
+    {% endif %}
+  </div>
+  {% if result.comparable > 0 %}
+    <p class="muted">挖深体积＝同址格水深增加幅度×每格面积之和；回淤体积＝水深减少幅度×每格面积之和。</p>
+  {% else %}
+    <p class="muted">范围内没有两期都有实测值的同址格，不报方量。</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

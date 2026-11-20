@@ -4,11 +4,15 @@
   /tiles                应交瓦片清单 + 录入应交瓦片
   /tiles/<r>/<c>/upload 按坐标交图 / 换交（上传 64×64 水深 CSV）
   /gaps                 缺测片清单（直接读取已算好的清单）
+  /volume               疏浚方量核算（固定基期 + 两期对比）
 
 核算期间的并发约定：
-  * 写操作（录入、交图）经全局锁串行，且“交图状态 + 缺测片清单”在同一事务提交；
-  * 读清单不加锁，SQLite WAL 下读到的始终是最近一次提交成功的清单，
-    即核算期间仍可查原清单，失败时两者都保留原状。
+  * 写操作（录入、交图、固定基期）经全局锁串行；“交图状态 + 缺测片清单 +
+    实测水深”在同一事务提交；
+  * 基期的“复制 + 生效”也在同一事务：新基期完整保存后才生效，失败或中断
+    重启后仍可查上一次完整基期；固定期间交图照常排队进行，查询仍用原基期；
+  * 读清单、方量核算不加锁，SQLite WAL 下读到的始终是最近一次提交成功的
+    快照，即核算期间仍可查原清单与原基期。
 """
 import json
 import os
@@ -31,7 +35,7 @@ def create_app() -> Flask:
     bathy.init_db(conn)
     conn.close()
 
-    write_lock = threading.Lock()  # 串行化录入/交图引发的核算；读清单不加锁
+    write_lock = threading.Lock()  # 串行化录入/交图/固定基期；读清单、核算不加锁
 
     def get_db():
         if "db" not in g:
@@ -108,22 +112,22 @@ def create_app() -> Flask:
             flash("请选择要上传的 CSV 文件", "error")
             return redirect(url_for("upload_form", tr=tr, tc=tc))
         try:
-            missing = bathy.parse_depth_csv(file.read())
+            depths, missing = bathy.parse_depth_csv(file.read())
         except ValueError as exc:
-            # 校验失败：不写库，交图状态与清单都保留原状
+            # 校验失败：不写库，交图状态、实测水深与清单都保留原状
             flash(f"CSV 校验失败，未作任何更改：{exc}", "error")
             return redirect(url_for("upload_form", tr=tr, tc=tc))
         replaced = tile["status"] == bathy.STATUS_DELIVERED
         with write_lock:
             try:
-                with conn:  # 交图状态与缺测片清单同事务，失败一起回滚
-                    bathy.recompute_tile(conn, tr, tc, missing)
+                with conn:  # 实测水深、交图状态与缺测片清单同事务，失败一起回滚
+                    bathy.recompute_tile(conn, tr, tc, depths, missing)
             except Exception as exc:  # 任何失败都必须保留原状
                 flash(f"交图失败，已保留原状：{exc}", "error")
                 return redirect(url_for("upload_form", tr=tr, tc=tc))
         flash(
             f"瓦片 ({tr}, {tc}) {'换交' if replaced else '交图'}成功："
-            f"缺测 {len(missing)} 格，缺测片清单已更新",
+            f"实测水深 {len(depths)} 格、缺测 {len(missing)} 格，缺测片清单已更新",
             "success")
         return redirect(url_for("gaps"))
 
@@ -158,6 +162,48 @@ def create_app() -> Flask:
                 1 for it in items if it["status"] == bathy.GAP_PENDING_RESURVEY),
         }
         return render_template("gaps.html", gaps=items, summary=summary)
+
+    # ---------------- 疏浚方量核算 ----------------
+
+    @app.route("/volume", methods=["GET", "POST"])
+    def volume():
+        conn = get_db()
+        form = {"r0": "", "r1": "", "c0": "", "c1": "", "area": ""}
+        result = None
+        if request.method == "POST":
+            form = {k: request.form.get(k, "").strip() for k in form}
+            try:
+                r0, r1 = int(form["r0"]), int(form["r1"])
+                c0, c1 = int(form["c0"]), int(form["c1"])
+                area = float(form["area"])
+            except ValueError:
+                flash("起止行列必须是整数，每格面积必须是数值（平方米）", "error")
+            else:
+                try:
+                    result = bathy.compute_volume(conn, r0, r1, c0, c1, area)
+                except ValueError as exc:
+                    flash(str(exc), "error")
+                else:
+                    if result is None:
+                        flash("尚未固定基期，请先固定基期再核算", "error")
+        return render_template(
+            "volume.html", baseline=bathy.latest_baseline(conn),
+            result=result, form=form)
+
+    @app.route("/baseline", methods=["POST"])
+    def fix_baseline():
+        conn = get_db()
+        with write_lock:  # 与交图串行：以开始固定时已交的实测水深为准
+            try:
+                with conn:  # 复制 + 生效同事务：完整保存后才生效
+                    baseline_id, cell_count = bathy.fix_baseline(conn)
+            except Exception as exc:  # 失败/中断：仍可查上一次完整基期
+                flash(f"固定基期失败，仍沿用上一次完整基期：{exc}", "error")
+            else:
+                flash(
+                    f"基期 #{baseline_id} 已固定：{cell_count} 格实测水深，"
+                    "核算即以此为准", "success")
+        return redirect(url_for("volume"))
 
     return app
 

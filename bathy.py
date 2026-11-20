@@ -14,12 +14,20 @@
   * 受影响缺测片随之合并、拆分或改变状态；
   * 交图状态与缺测片清单在同一事务中更新，失败一起回滚、保留原状；
   * 核算（读取）与写入分离，配合 SQLite WAL，核算期间其他请求仍可读旧清单。
+
+实测水深与基期：
+  * 交图/换交保存以米计的有限实测水深，与交图状态、缺测清单在同一事务生效；
+  * 基期＝开始固定那一刻全部已交实测水深的快照；“复制 + 生效”在同一事务，
+    新基期完整保存后才生效，失败或中断重启后仍可查上一次完整基期；
+  * 方量核算在同一读事务快照内进行（同一基期、同一现期），
+    只比较两期都有实测值的同址格。
 """
 from __future__ import annotations
 
 import csv
 import io
 import json
+import math
 import sqlite3
 from datetime import datetime
 
@@ -40,6 +48,9 @@ TILE_STATUS_LABELS = {
     STATUS_EXPECTED: "应交未交",
     STATUS_DELIVERED: "已交",
 }
+
+BASELINE_BUILDING = "building"  # 正在固定（未生效）
+BASELINE_ACTIVE = "active"      # 完整保存（可核算）
 
 NEIGHBORS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
@@ -79,6 +90,33 @@ CREATE TABLE IF NOT EXISTS gap_cells (
 
 CREATE INDEX IF NOT EXISTS idx_gap_cells_gap ON gap_cells(gap_id);
 CREATE INDEX IF NOT EXISTS idx_gap_cells_tile ON gap_cells(tile_row, tile_col);
+
+-- 现期实测水深（米）：交图/换交时与交图状态、缺测清单同一事务写入；
+-- 缺测格没有记录。旧库中本表建立前已交的瓦片没有水深，核算时计为不可比。
+CREATE TABLE IF NOT EXISTS depths (
+    global_row INTEGER NOT NULL,
+    global_col INTEGER NOT NULL,
+    depth      REAL NOT NULL,
+    PRIMARY KEY (global_row, global_col)
+);
+
+-- 基期：building 表示正在固定（未生效），active 表示完整保存、可用于核算。
+-- 查询只认最近一次 active 基期，故失败或中断重启后仍可查上一次完整基期。
+CREATE TABLE IF NOT EXISTS baselines (
+    baseline_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state       TEXT NOT NULL,
+    cell_count  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+-- 基期水深快照：随基期在同一事务整体写入并生效。
+CREATE TABLE IF NOT EXISTS baseline_depths (
+    baseline_id INTEGER NOT NULL REFERENCES baselines(baseline_id) ON DELETE CASCADE,
+    global_row  INTEGER NOT NULL,
+    global_col  INTEGER NOT NULL,
+    depth       REAL NOT NULL,
+    PRIMARY KEY (baseline_id, global_row, global_col)
+);
 """
 
 
@@ -102,10 +140,12 @@ def now_str() -> str:
 
 # ---------------------------------------------------------------- CSV 解析
 
-def parse_depth_csv(data: bytes) -> set[tuple[int, int]]:
-    """解析 64×64 水深 CSV，返回缺测格集合 {(cell_row, cell_col)}。
+def parse_depth_csv(data: bytes) -> tuple[dict[tuple[int, int], float],
+                                          set[tuple[int, int]]]:
+    """解析 64×64 水深 CSV，返回 (实测水深, 缺测格集合)。
 
-    空单元格表示缺测；非空单元格必须是可解析的数值。
+    实测水深为 {(cell_row, cell_col): 水深米数}；空单元格记入缺测格集合；
+    非空单元格必须是以米计的有限数值（拒绝 NaN、±Inf）。
     任何格式错误都抛出 ValueError，调用方据此保留原状、不写库。
     """
     try:
@@ -115,6 +155,7 @@ def parse_depth_csv(data: bytes) -> set[tuple[int, int]]:
     rows = [row for row in csv.reader(io.StringIO(text)) if row]  # 跳过空行
     if len(rows) != TILE_SIZE:
         raise ValueError(f"应为 {TILE_SIZE} 行，实际 {len(rows)} 行")
+    depths: dict[tuple[int, int], float] = {}
     missing: set[tuple[int, int]] = set()
     for i, row in enumerate(rows):
         if len(row) != TILE_SIZE:
@@ -125,12 +166,16 @@ def parse_depth_csv(data: bytes) -> set[tuple[int, int]]:
                 missing.add((i, j))
                 continue
             try:
-                float(value)
+                depth = float(value)
             except ValueError as exc:
                 raise ValueError(
                     f"第 {i + 1} 行第 {j + 1} 列不是有效水深数值：{value!r}"
                 ) from exc
-    return missing
+            if not math.isfinite(depth):
+                raise ValueError(
+                    f"第 {i + 1} 行第 {j + 1} 列水深必须是以米计的有限数值：{value!r}")
+            depths[(i, j)] = depth
+    return depths, missing
 
 
 # ---------------------------------------------------------------- 缺测片核算
@@ -199,16 +244,17 @@ def _gap_stats(comp: list[tuple[int, int]],
 
 
 def recompute_tile(conn: sqlite3.Connection, tr: int, tc: int,
+                   depths: dict[tuple[int, int], float],
                    new_missing: set[tuple[int, int]]) -> None:
     """瓦片 (tr, tc) 交图/换交后的局部重算。
 
-    new_missing 为本瓦片新的缺测格集合（瓦片内坐标）。
-    只扫描本次上传的格网：受影响的是“在本瓦片内有缺测格”或“沿边与本瓦片
-    相邻”的缺测片；这些片连同本瓦片新缺测格一起重新划分连通分量，
-    从而实现跨瓦片的合并、拆分与状态变更，其余缺测片保持不动。
+    depths 为本瓦片新的实测水深（瓦片内坐标，米），new_missing 为新的缺测格
+    集合（瓦片内坐标）。只扫描本次上传的格网：受影响的是“在本瓦片内有缺测格”
+    或“沿边与本瓦片相邻”的缺测片；这些片连同本瓦片新缺测格一起重新划分连通
+    分量，从而实现跨瓦片的合并、拆分与状态变更，其余缺测片保持不动。
 
-    调用方负责事务：本函数先读后写，全部写入与瓦片状态更新落在同一事务，
-    任一步失败回滚即保留原状。
+    调用方负责事务：本函数先读后写，实测水深、缺测片清单与瓦片交图状态的全部
+    写入落在同一事务，任一步失败回滚即保留原状。
     """
     # 1) 受影响的既有缺测片：本瓦片内的 + 沿边相邻的
     affected = {row[0] for row in conn.execute(
@@ -257,6 +303,14 @@ def recompute_tile(conn: sqlite3.Connection, tr: int, tc: int,
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             [(gap_id, gr // TILE_SIZE, gc // TILE_SIZE,
               gr % TILE_SIZE, gc % TILE_SIZE, gr, gc) for gr, gc in g["cells"]])
+    # 实测水深：先删本瓦片旧值，再按新格网写入（与交图状态、缺测清单同事务）
+    conn.execute(
+        """DELETE FROM depths
+           WHERE global_row BETWEEN ? AND ? AND global_col BETWEEN ? AND ?""",
+        (base_r, base_r + TILE_SIZE - 1, base_c, base_c + TILE_SIZE - 1))
+    conn.executemany(
+        "INSERT INTO depths (global_row, global_col, depth) VALUES (?, ?, ?)",
+        [(base_r + cr, base_c + cc, d) for (cr, cc), d in depths.items()])
     conn.execute(
         """UPDATE tiles SET status = ?, missing_count = ?, delivered_at = ?
            WHERE tile_row = ? AND tile_col = ?""",
@@ -289,3 +343,88 @@ def _refresh_gap_status(conn: sqlite3.Connection, gap_id: int,
     conn.execute(
         "UPDATE gaps SET status = ?, adjacent_missing = ?, updated_at = ? WHERE gap_id = ?",
         (status, json.dumps(sorted(adj)), now_str(), gap_id))
+
+
+# ---------------------------------------------------------------- 基期与方量核算
+
+def fix_baseline(conn: sqlite3.Connection) -> tuple[int, int]:
+    """把当前已交的实测水深固定为新基期，返回 (基期编号, 水深格数)。
+
+    复制与生效在同一事务（调用方负责，并需持写锁串行于交图）：
+    快照以开始固定时已交的水深为准；新基期完整保存后才生效；
+    失败或中断时事务回滚，上一次完整基期保持可查。
+    """
+    cur = conn.execute(
+        "INSERT INTO baselines (state, cell_count, created_at) VALUES (?, 0, ?)",
+        (BASELINE_BUILDING, now_str()))
+    baseline_id = cur.lastrowid
+    conn.execute(
+        """INSERT INTO baseline_depths (baseline_id, global_row, global_col, depth)
+           SELECT ?, global_row, global_col, depth FROM depths""",
+        (baseline_id,))
+    cell_count = conn.execute(
+        "SELECT COUNT(*) FROM baseline_depths WHERE baseline_id = ?",
+        (baseline_id,)).fetchone()[0]
+    conn.execute(
+        "UPDATE baselines SET state = ?, cell_count = ? WHERE baseline_id = ?",
+        (BASELINE_ACTIVE, cell_count, baseline_id))
+    return baseline_id, cell_count
+
+
+def latest_baseline(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    """当前生效的基期（最近一次完整保存的）；没有则为 None。"""
+    return conn.execute(
+        """SELECT baseline_id, cell_count, created_at FROM baselines
+           WHERE state = ? ORDER BY baseline_id DESC LIMIT 1""",
+        (BASELINE_ACTIVE,)).fetchone()
+
+
+def compute_volume(conn: sqlite3.Connection, r0: int, r1: int,
+                   c0: int, c1: int, cell_area: float) -> dict | None:
+    """疏浚方量核算：同一读事务快照内对比当前基期与现期实测水深。
+
+    范围为全局格网 [r0, r1] × [c0, c1]（含端点），cell_area 为每格面积
+    （平方米）。只比较两期都有实测值的同址格：水深增加幅度乘格面积累加为
+    挖深体积，减少幅度乘格面积累加为回淤体积；其余格（含旧库未保存水深的）
+    计为不可比。没有基期时返回 None；没有可比格时体积为 0，由调用方决定
+    不报方量。
+    """
+    if r1 < r0:
+        raise ValueError("起行不能大于止行")
+    if c1 < c0:
+        raise ValueError("起列不能大于止列")
+    if not math.isfinite(cell_area) or cell_area <= 0:
+        raise ValueError("每格面积必须是正数（平方米）")
+    conn.execute("BEGIN")  # 读事务：把基期与现期绑定到同一快照
+    try:
+        base = latest_baseline(conn)
+        if base is None:
+            return None
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(SUM(CASE WHEN d.depth > b.depth
+                                     THEN d.depth - b.depth END), 0.0) AS deepened,
+                   COALESCE(SUM(CASE WHEN d.depth < b.depth
+                                     THEN b.depth - d.depth END), 0.0) AS silted
+            FROM baseline_depths b
+            JOIN depths d
+              ON d.global_row = b.global_row AND d.global_col = b.global_col
+            WHERE b.baseline_id = ?
+              AND b.global_row BETWEEN ? AND ?
+              AND b.global_col BETWEEN ? AND ?
+            """,
+            (base["baseline_id"], r0, r1, c0, c1)).fetchone()
+    finally:
+        conn.execute("ROLLBACK")  # 只读事务，回滚即释放快照
+    total = (r1 - r0 + 1) * (c1 - c0 + 1)
+    return {
+        "baseline_id": base["baseline_id"],
+        "baseline_time": base["created_at"],
+        "r0": r0, "r1": r1, "c0": c0, "c1": c1,
+        "cell_area": cell_area,
+        "comparable": row["n"],
+        "incomparable": total - row["n"],
+        "dig_volume": row["deepened"] * cell_area,
+        "silt_volume": row["silted"] * cell_area,
+    }
